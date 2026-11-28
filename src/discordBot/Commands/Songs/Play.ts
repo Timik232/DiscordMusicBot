@@ -26,7 +26,8 @@ export const Play: Command = {
             await this.connectToVoiceChannel(channel, interaction);
             connection = this.connections.get(interaction.guildId || "");
             if (!connection) {
-                // connectToVoiceChannel() has already answered the user; nothing could be played.
+                // connectToVoiceChannel() has already answered; resolve the deferred reply too.
+                await interaction.editReply({ content: "Failed to join voice channel." });
                 return;
             }
         }
@@ -42,7 +43,7 @@ export const Play: Command = {
         let file = await this.fileWorker.downloadFile(interaction.options.get("url")?.value as string);
         if (this.player.isCancelled(ticket)) {
             // Stop/quit happened while the download was running: do not start the track.
-            await interaction.followUp(stoppedMessage);
+            await interaction.editReply(stoppedMessage);
             return;
         }
         await interaction.followUp({

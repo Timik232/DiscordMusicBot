@@ -9,8 +9,8 @@ export const Quit: Command = {
     description: "Stop playback and disconnect the bot from the voice channel",
     async run(client, interaction) {
         const left = this.player.quit(interaction.guildId || "");
-        await interaction.followUp({
-            ephemeral: true,
+        // editReply replaces the "thinking..." placeholder left by deferReply().
+        await interaction.editReply({
             content: left
                 ? "👋 Playback stopped, bot left the voice channel."
                 : "❌ Not connected to a voice channel."

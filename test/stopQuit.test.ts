@@ -5,7 +5,9 @@ import type { ChatInputCommandInteraction, Client } from "discord.js";
 import { AudioPlayer } from "../src/discordBot/AudioPlayer.ts";
 import type { Connection } from "../src/discordBot/Connection.ts";
 import { Bot } from "../src/discordBot/DiscordBot.ts";
+import { Checker } from "../src/discordBot/Checker.ts";
 import { Quit } from "../src/discordBot/Commands/Quit.ts";
+import { Play } from "../src/discordBot/Commands/Songs/Play.ts";
 
 /**
  * Behaviour contract (2026-11-28):
@@ -61,7 +63,46 @@ function commandInteraction(guildId: string) {
             replies.push(options);
             return {} as never;
         },
+        editReply: async (options: Reply) => {
+            replies.push(options);
+            return {} as never;
+        },
     } as unknown as ChatInputCommandInteraction & { replies: Reply[] };
+}
+
+/** /play needs the url option; every reply is recorded with the API that produced it. */
+function playInteraction(guildId: string, url = "https://youtu.be/aaaaaaaaaaa") {
+    const replies: { api: "followUp" | "editReply"; content?: string }[] = [];
+    const record = (api: "followUp" | "editReply") => async (options: Reply) => {
+        replies.push({ api, content: options.content });
+        return {} as never;
+    };
+    return {
+        guildId,
+        replies,
+        options: { get: () => ({ value: url }) },
+        followUp: record("followUp"),
+        editReply: record("editReply"),
+    } as unknown as ChatInputCommandInteraction & { replies: { api: string; content?: string }[] };
+}
+
+/** Bot whose download only finishes when the test calls finish(); playSound is recorded. */
+function playBot() {
+    let finishDownload!: (file: string) => void;
+    const download = { started: false };
+    const bot = new Bot({
+        downloadFile: () => {
+            download.started = true;
+            return new Promise<string>((resolve) => {
+                finishDownload = resolve;
+            });
+        },
+    } as never, {} as never);
+    const played: string[] = [];
+    bot.player.playSound = ((_guildId: string, file: string) => {
+        played.push(file);
+    }) as never;
+    return { bot, played, download, finish: (file: string) => finishDownload(file) };
 }
 
 function buttonInteraction(customId: string, guildId: string) {
@@ -166,8 +207,101 @@ test("/quit: leaves the voice channel and tells the user", async () => {
     assert.equal(probe.playerStops, 1);
     assert.equal(probe.destroys, 1, "/quit must make the bot leave the voice channel");
     assert.equal(interaction.replies.length, 1);
-    assert.equal(interaction.replies[0].ephemeral, true);
     assert.match(interaction.replies[0].content ?? "", /left/i);
+});
+
+test("/quit: resolves the deferred reply instead of leaving 'thinking...'", async () => {
+    const interaction = playInteraction(GUILD);
+    const editReply = interaction.editReply;
+    let edited = 0;
+    interaction.editReply = (async (options: Reply) => {
+        edited++;
+        return editReply(options);
+    }) as typeof interaction.editReply;
+
+    await Quit.run.call(newBot(), {} as Client, interaction);
+
+    assert.equal(edited, 1, "/quit must answer through editReply (the command is deferred)");
+});
+
+test("downloadTicket(): a ticket issued after stop() stays valid", () => {
+    const bot = newBot();
+    installConnection(bot, false);
+    const player = new AudioPlayer(bot);
+
+    player.stop(GUILD);
+    const ticket = player.downloadTicket(GUILD)!;
+
+    assert.equal(player.isCancelled(ticket), false, "only tickets issued before the stop are cancelled");
+});
+
+test("/play: Stop pressed while the download is running → the track is not played", async () => {
+    const { bot, played, download, finish } = playBot();
+    installConnection(bot, false);
+    const interaction = playInteraction(GUILD);
+
+    const run = Play.run.call(bot, {} as Client, interaction);
+    assert.equal(download.started, true, "/play must have reached the download");
+    bot.player.stop(GUILD);
+    finish("/tmp/song.mp3");
+    await run;
+
+    assert.deepEqual(played, [], "a track downloaded across a Stop must not start");
+    assert.ok(interaction.replies.some((r) => /stopped/i.test(r.content ?? "")), "the user is told why");
+    assert.equal(
+        interaction.replies.filter((r) => /^downloaded!$/i.test(r.content ?? "")).length,
+        0,
+        "a cancelled track must not even announce 'Downloaded!'"
+    );
+});
+
+test("/play: without a Stop the downloaded track is played", async () => {
+    const { bot, played, finish } = playBot();
+    installConnection(bot, false);
+    const interaction = playInteraction(GUILD);
+
+    const run = Play.run.call(bot, {} as Client, interaction);
+    finish("/tmp/song.mp3");
+    await run;
+
+    assert.deepEqual(played, ["/tmp/song.mp3"]);
+    assert.equal(interaction.replies.some((r) => /stopped/i.test(r.content ?? "")), false);
+});
+
+test("/play: Stop pressed while the 'Downloaded!' reply is being sent → the track is not played", async () => {
+    const { bot, played, finish } = playBot();
+    installConnection(bot, false);
+    const interaction = playInteraction(GUILD);
+    // The Stop lands in the window between the first isCancelled() check and playSound().
+    const plainFollowUp = interaction.followUp;
+    interaction.followUp = (async (options: Reply) => {
+        if (/downloaded/i.test(options.content ?? "")) {
+            bot.player.stop(GUILD);
+        }
+        return plainFollowUp(options);
+    }) as typeof interaction.followUp;
+
+    const run = Play.run.call(bot, {} as Client, interaction);
+    finish("/tmp/song.mp3");
+    await run;
+
+    assert.deepEqual(played, [], "the re-check right before playSound() must catch this Stop");
+});
+
+test("/play: when the voice join fails nothing is downloaded and the deferred reply is resolved", async () => {
+    const { bot, download } = playBot();
+    const interaction = playInteraction(GUILD);
+    const getChannel = Checker.GetChannelFromInteraction;
+    Checker.GetChannelFromInteraction = (async () => ({ id: "voice-1" })) as never;
+    (bot as unknown as { connectToVoiceChannel: () => Promise<void> }).connectToVoiceChannel = async () => {};
+    try {
+        await Play.run.call(bot, {} as Client, interaction);
+    } finally {
+        Checker.GetChannelFromInteraction = getChannel;
+    }
+
+    assert.equal(download.started, false, "no download without a voice connection");
+    assert.ok(interaction.replies.some((r) => /failed to join/i.test(r.content ?? "")));
 });
 
 test("/quit: without a voice channel answers 'not connected' and destroys nothing", async () => {
